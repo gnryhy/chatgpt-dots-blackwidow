@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+import re
+import subprocess
+import sys
+
+allowed = set("""
+.gitignore README.md .githooks/pre-commit Sources/main.swift Sources/Bridge.swift
+Sources/ScreenCompanion.swift Sources/Transcript.swift Bridge/bridge.py
+Bridge/session.py Bridge/Kasa.swift Tests/test_bridge.py
+""".split())
+rules = (
+    r"-----BEGIN [^-]*PRIVATE KEY-----",
+    r"(?i)\b(?:sk-|whsec_|tunnel_|sess-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}",
+    r"(?i)\b(?:org-|proj_|chatcmpl-|libfile_|ccarenv_)[a-z0-9_-]{10,}",
+    r"/(?:Users|home)/[^/\s]+/",
+    r"https?://[^\s/@]+:[^\s/@]+@",
+    r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
+    r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b",
+    r"\b[A-Za-z0-9+/=_-]{64,}\b",
+)
+entries = subprocess.check_output(["git","ls-files","--stage","-z"])
+for entry in entries.split(b"\0"):
+    if not entry:
+        continue
+    meta, path = entry.split(b"\t",1)
+    mode, oid, stage = meta.split()
+    if path.decode() not in allowed or mode not in (b"100644",b"100755") or stage != b"0":
+        sys.exit("Public dosya listesi veya dosya türü uyuşmuyor.")
+    data = subprocess.check_output(["git","cat-file","blob",oid]).decode("utf-8")
+    if "\0" in data or any(re.search(pattern,data) for pattern in rules):
+        sys.exit("Olası hassas veri. Dosyayı yerel olarak inceleyin: " + path.decode())

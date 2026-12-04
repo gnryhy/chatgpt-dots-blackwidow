@@ -1,0 +1,16 @@
+*
+!/.gitignore
+!/README.md
+!/Sources/
+!/Sources/main.swift
+!/Sources/Bridge.swift
+!/Sources/Transcript.swift
+!/Sources/ScreenCompanion.swift
+!/Bridge/
+!/Bridge/Kasa.swift
+!/Bridge/bridge.py
+!/Bridge/session.py
+!/Tests/
+!/Tests/test_bridge.py
+!/.githooks/
+!/.githooks/pre-commit
