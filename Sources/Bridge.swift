@@ -7,14 +7,26 @@ struct BridgeUpdate: Decodable {
         let status: String
         let created, answered_at, typing_until: Double?
         let answer: String?
+        var side:Int? = nil
+        var media:String? = nil
+        var extraMedia:String? = nil
+        var mediaTypes:[String] { [media].compactMap { $0 } + (extraMedia?.components(separatedBy:",") ?? []) }
+        var key:String { id + (side == 1 ? "/reply" : "/me") }
+        var stamp:Double { side == 1 ? answered_at ?? (created ?? 0)+0.001 : created ?? 0 }
     }
     struct SampleScore: Decodable {
         let sample_id, activity, tone: String
         let activity_score, tone_score: Double
     }
+    struct TracePoint:Decodable {let id,event:String;let time:Double}
+    let screenTrace:TracePoint?
     let sampleScore: SampleScore?
-    let sampleFailure: String?
+    let sampleFailure, sampleStage, sampleProgress: String?
     let history: [Message]?
+    let page:[Message]?
+    let hasMore, resetHistory:Bool?
+    let days,preview:Int?
+    let request, exportID,fileData:String?
     let online: Bool?
     let instruction, connectionError: String?
     let paired: Bool?
@@ -57,6 +69,11 @@ final class BubbleBridge {
         }
     }
 
+    func sendFiles(_ files:[[String:String]],text:String,id:String) throws {
+        var line = try JSONSerialization.data(withJSONObject:["files":files,"text":text,"id":id])
+        line.append(10)
+        try commands.fileHandleForWriting.write(contentsOf:line)
+    }
     func send(_ text: String, id: String) throws {
         var data = try JSONEncoder().encode(["id": id, "text": text])
         data.append(10)

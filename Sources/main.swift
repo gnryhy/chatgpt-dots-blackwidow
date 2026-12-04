@@ -1,4 +1,6 @@
 import AppKit
+import UniformTypeIdentifiers
+import CryptoKit
 import Carbon
 import UserNotifications
 
@@ -97,6 +99,11 @@ final class GrappleCable: NSView {
 }
 
 final class AvatarButton: NSButton {
+    var afterFrame:((NSImage?)->Void)?
+    override func draw(_ dirtyRect:NSRect) {
+        super.draw(dirtyRect)
+        afterFrame?(image)
+    }
     var movableAnchor: (() -> NSPoint?)?
     var place: ((NSPoint, NSPoint) -> Void)?
     private var press: (cursor: NSPoint, anchor: NSPoint)?
@@ -169,6 +176,83 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
     let transcript = Transcript(frame:.zero)
     var rows: [BridgeUpdate.Message] = []
+    var latest:[BridgeUpdate.Message] = []
+    var hasEarlier = false, latestHasEarlier = false, browsed = false
+    var pageRequest:String?
+    let retentionMenu = NSMenu(title:"Sohbet geçmişini sakla")
+    let attach = NSButton()
+    struct DraftAttachment { let name:String, mime:String, data:Data }
+    var draftFiles:[DraftAttachment] = []
+    let footerDock = NSView()
+    let attachmentList = NSScrollView()
+    let attachmentRows = Page()
+    var exports:[String:URL] = [:]
+    let formats = ["jpg":"image/jpeg","jpeg":"image/jpeg","png":"image/png","wav":"audio/wav","mp3":"audio/mpeg","mp4":"video/mp4"]
+    func problem(_ text:String) {
+        let alert=NSAlert(); alert.messageText=text; alert.runModal()
+    }
+    @objc func chooseRetention(_ item:NSMenuItem) {
+        try? bridge.screen(["action":"previewRetention","days":String(item.tag)])
+    }
+    func fetchEarlier() {
+        guard expanded, hasEarlier, pageRequest == nil, let first=rows.first else { return }
+        let id=UUID().uuidString
+        pageRequest=id
+        do { try bridge.screen(["action":"history","before":first.id,"side":String(first.side ?? 0),"request":id]) }
+        catch { pageRequest=nil }
+    }
+    func mergeHistory(_ old:[BridgeUpdate.Message], _ new:[BridgeUpdate.Message]) -> [BridgeUpdate.Message] {
+        var unique=[String:BridgeUpdate.Message]()
+        for row in old+new { unique[row.key]=row }
+        return unique.values.sorted { $0.stamp == $1.stamp ? ($0.id,$0.side ?? 0)<($1.id,$1.side ?? 0) : $0.stamp<$1.stamp }
+    }
+    @objc func attachFile() {
+        guard sendingID == nil else { return }
+        let panel=NSOpenPanel()
+        panel.allowsMultipleSelection=true
+        panel.allowedContentTypes=formats.keys.compactMap { UTType(filenameExtension:$0) }
+        guard panel.runModal() == .OK else {return}
+        guard draftFiles.count+panel.urls.count<=10 else {problem("Bir mesaja en fazla 10 dosya eklenebilir.");return}
+        var additions=[DraftAttachment]()
+        var bytes=draftFiles.reduce(0){$0+$1.data.count}
+        for url in panel.urls {
+            guard let mime=formats[url.pathExtension.lowercased()],let size=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+                  size>0,size<=8*1024*1024-bytes,let data=try? Data(contentsOf:url),data.count<=8*1024*1024-bytes else {
+                problem("Seçilen dosyalar okunamadı veya toplam 8 MB sınırını aşıyor.");return
+            }
+            additions.append(DraftAttachment(name:url.lastPathComponent,mime:mime,data:data));bytes+=data.count
+        }
+        draftFiles.append(contentsOf:additions);refreshAttachments()
+        if let last=attachmentRows.subviews.last { attachmentRows.scrollToVisible(last.frame) }
+    }
+    @objc func removeAttachment(_ button:NSButton) {
+        guard sendingID==nil,draftFiles.indices.contains(button.tag) else{return}
+        draftFiles.remove(at:button.tag);refreshAttachments()
+    }
+    func clearAttachment() {draftFiles.removeAll();refreshAttachments()}
+    func refreshAttachments() {
+        attachmentRows.subviews.forEach{$0.removeFromSuperview()}
+        for (i,file) in draftFiles.enumerated() {
+            let label=NSTextField(labelWithString:file.name)
+            label.lineBreakMode = .byTruncatingMiddle;label.toolTip=file.name
+            let remove=NSButton(title:"×",target:self,action:#selector(removeAttachment(_:)))
+            remove.tag=i;remove.isBordered=false;remove.setAccessibilityLabel(file.name+" ekini kaldır")
+            attachmentRows.addSubview(label);attachmentRows.addSubview(remove)
+        }
+        if expanded {layout(expand:true)}
+    }
+    func saveAttachment(_ key:String,_ index:Int) {
+        guard let row=rows.first(where:{$0.key==key}),row.mediaTypes.indices.contains(index) else{return}
+        let mime=row.mediaTypes[index]
+        let panel=NSSavePanel()
+        guard let ext=formats.keys.sorted().first(where:{formats[$0]==mime}) else {return}
+        panel.nameFieldStringValue="Natasha."+ext
+        if let type=UTType(filenameExtension:ext) {panel.allowedContentTypes=[type]}
+        guard panel.runModal() == .OK,let url=panel.url else{return}
+        let req=UUID().uuidString;exports[req]=url
+        do { try bridge.screen(["action":"export","id":row.id,"side":String(row.side ?? 0),"pos":String(index),"request":req]) }
+        catch { exports[req]=nil;problem("Ek alınamadı.") }
+    }
     var knownAnswers: Set<String>?
     var unread = false
     var ticks = 0
@@ -204,6 +288,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         pickers.removeAll()
     }
     @objc func pickLocation() {
+        guard !screenOnly else {return}
         collapse()
         endPicking()
         for screen in NSScreen.screens {
@@ -230,6 +315,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
     func applicationDidResignActive(_ notification: Notification) { endPicking() }
     func go(to point: NSPoint, on screen: NSScreen?) {
+        guard !screenOnly else {return}
         setMode(.fixed)
         destinationScreen = screen
         runsToTarget = true
@@ -255,7 +341,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         if selected == .hidden { panel.orderOut(nil) }
     }
     func stepMotion(horizontalOnly: Bool = false, smoothDrop: Bool = false) {
-        guard !expanded, mode != .hidden, pickers.isEmpty else { return }
+        guard !screenOnly, !expanded, mode != .hidden, pickers.isEmpty else { return }
         if horizontalOnly && (destination == nil || destination?.x == anchor?.x) { return }
         if mode == .peek { layout(expand: false); return }
         guard let point = anchor else { return }
@@ -363,7 +449,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     let sceneMenu = NSMenu(title:"Bekleme sahnesi")
     var passageTarget: Int?
     var canChooseScene: Bool {
-        mode == .fixed && !expanded && !unread && destination == nil && pickers.isEmpty && passageFrame == nil
+        !screenOnly && mode == .fixed && !expanded && !unread && destination == nil && pickers.isEmpty && passageFrame == nil
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === moodMenu {
@@ -390,6 +476,21 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         selectedMood = nil
         manualRest = true
         beginPassage(to:target)
+    }
+    var disabledRest=Set<Int>()
+    func nextAutomaticScene() -> Int? {
+        for offset in 1...sceneNames.count {
+            let next=(lastCompletedScene+offset)%sceneNames.count
+            if !disabledRest.contains(next) {return next}
+        }
+        return nil
+    }
+    @objc func toggleAutomaticScene(_ sender:NSMenuItem) {
+        let id=sender.tag
+        if disabledRest.contains(id) {disabledRest.remove(id)} else {disabledRest.insert(id)}
+        sender.state=disabledRest.contains(id) ? .off : .on
+        if !testMode {UserDefaults.standard.set(Array(disabledRest).sorted(),forKey:"excludedAutomaticScenes")}
+        if !manualRest && disabledRest.contains(id) && (restScene==id || passageTarget==id) {resetLeisure()}
     }
     var manualRest = false
     func beginPassage(to target: Int) {
@@ -597,11 +698,17 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
 
     func renderCompanion(now:Double) -> Bool {
-        guard screenCompanion.enabled, canChooseScene, selectedMood == nil, classicSelection == nil, !manualRest else { return false }
-        let elapsed = now-reactionStart
-        if let mood = reactionMood, elapsed < 5 { badge.image = moodFrame(mood,elapsed:elapsed); return true }
-        if reactionWork, elapsed < 105 { badge.image = classicFrame(7,elapsed:elapsed); return true }
-        return false
+        guard screenOnly else {return false}
+        if mode == .hidden {return true}
+        defer { if drawSample != nil {drawImage=badge.image} }
+        let elapsed=now-reactionStart
+        if unread && !expanded { badge.image=phone[index]; return true }
+        if let mood=reactionMood,!disabledReactions.contains(mood) {
+            badge.image=moodFrame(mood,elapsed:elapsed)
+        } else if reactionWork && !disabledReactions.contains(-1) {
+            badge.image=classicFrame(7,elapsed:elapsed)
+        } else {badge.image=moodPoses[15]}
+        return true
     }
     func updateLeisure() {
         if renderCompanion(now:ProcessInfo.processInfo.systemUptime) { return }
@@ -627,8 +734,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             restTicks += 1
             if restTicks >= holdTicks {
                 manualRest = false
-                beginPassage(to:(lastCompletedScene+1)%sceneNames.count)
-                return
+                if let next=nextAutomaticScene(),next != restScene {beginPassage(to:next);return}
+                restTicks=0
             }
         } else if restTicks != 0 || passageFrame != nil || restScene >= 0 { resetLeisure() }
         guard destination == nil || expanded || unread && mode == .roam else { return }
@@ -713,11 +820,60 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         let settings = menu.addItem(withTitle:"Ayarlar",action:nil,keyEquivalent:"")
         let settingsMenu = NSMenu(title:"Ayarlar")
         settings.submenu = settingsMenu
+        settingsMenu.addItem(withTitle:retentionMenu.title,action:nil,keyEquivalent:"").submenu=retentionMenu
+        for (days,title) in [(0,"Süresiz"),(30,"30 gün"),(90,"90 gün"),(365,"1 yıl")] {
+            let item=retentionMenu.addItem(withTitle:title,action:#selector(chooseRetention(_:)),keyEquivalent:"");item.tag=days;item.target=self
+        }
+        transcript.earlier = { [weak self] in self?.fetchEarlier() }
+        NotificationCenter.default.addObserver(forName:NSScrollView.didLiveScrollNotification,object:transcript,queue:.main) { [weak self] _ in
+            if let self, self.transcript.contentView.bounds.minY<90 { self.fetchEarlier() }
+        }
+        transcript.saveFile = { [weak self] in self?.saveAttachment($0,$1) }
         screenItem.title = "Ekrana eşlik et…"; screenItem.target = self
         screenItem.action = #selector(toggleCompanion); settingsMenu.addItem(screenItem)
+        if !testMode { screenCompanion.setInterval(UserDefaults.standard.integer(forKey:"screenIntervalSeconds")) }
+        settingsMenu.addItem(withTitle:intervalMenu.title,action:nil,keyEquivalent:"").submenu = intervalMenu
+        for seconds in ScreenCompanion.intervals {
+            let label = seconds < 60 ? "\(seconds) saniye" : "\(seconds/60) dakika"
+            let option = intervalMenu.addItem(withTitle:label,action:#selector(chooseScreenInterval(_:)),keyEquivalent:"")
+            option.target = self; option.tag = seconds
+            option.state = seconds == screenCompanion.interval ? .on : .off
+        }
+        let idleMenu=NSMenu(title:"Otomatik bekleme sahneleri")
+        settingsMenu.addItem(withTitle:idleMenu.title,action:nil,keyEquivalent:"").submenu=idleMenu
+        if !testMode {disabledRest=Set(UserDefaults.standard.array(forKey:"excludedAutomaticScenes") as? [Int] ?? [])}
+        for (id,title) in sceneNames.enumerated() {
+            let item=idleMenu.addItem(withTitle:title,action:#selector(toggleAutomaticScene(_:)),keyEquivalent:"")
+            item.target=self;item.tag=id;item.state=disabledRest.contains(id) ? .off : .on
+        }
+        let animationMenu=NSMenu(title:"Eşlik animasyonları")
+        settingsMenu.addItem(withTitle:animationMenu.title,action:nil,keyEquivalent:"").submenu=animationMenu
+        if !testMode { disabledReactions=Set(UserDefaults.standard.array(forKey:"excludedScreenReactions") as? [Int] ?? []) }
+        for id in [0,1,2,5,6,8,-1] {
+            let item=animationMenu.addItem(withTitle:id == -1 ? "Bilgisayarda çalışma" : moodNames[id],action:#selector(toggleReaction(_:)),keyEquivalent:"")
+            item.target=self;item.tag=id;item.state=disabledReactions.contains(id) ? .off : .on
+        }
+        screenCompanion.sharing = { [weak self] active in self?.setScreenOnly(active) }
+        screenCompanion.sceneChanged = { [weak self] in self?.reactionMood=nil;self?.reactionWork=false }
+        settingsMenu.addItem(screenResult)
+        settingsMenu.addItem(withTitle:"Eşlik zaman çizelgesi…",action:#selector(showTiming),keyEquivalent:"").target=self
+        screenCompanion.trace.onChange = { [weak self] in self?.refreshTimingSoon() }
+        badge.afterFrame = { [weak self] image in
+            guard let self,let id=self.drawSample,let expected=self.drawImage,expected === image else{return}
+            self.screenCompanion.trace.mark(id,"AppKit ilk tepki karesini çizdi")
+            self.drawSample=nil;self.drawImage=nil
+        }
         screenCompanion.changed = { [weak self] in self?.screenItem.title = $0 }
+        screenCompanion.localResult = { [weak self] score,timing in self?.applyReaction(score,timing:timing) }
+        screenCompanion.refresh = { [weak self] id,jpeg in
+            do {try self?.bridge.screen(["action":"screen_refresh","id":id,"jpeg":jpeg])}
+            catch {self?.stopCompanion()}
+        }
         screenCompanion.output = { [weak self] id,jpeg in
-            do { try self?.bridge.screen(["action":"screen_frame","id":id,"jpeg":jpeg]) }
+            self?.screenCompanion.trace.mark(id,"IPC gönderimi başladı")
+            do { try self?.bridge.screen(["action":"screen_frame","id":id,"jpeg":jpeg])
+                self?.screenCompanion.trace.mark(id,"IPC yazımı tamamlandı")
+            }
             catch { self?.stopCompanion() }
         }
         screenCompanion.revoked = { [weak self] in try? self?.bridge.screen(["action":"screen_off"]) }
@@ -799,8 +955,12 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         bubble.addSubview(transcript)
         typingLine.setAccessibilityLabel("Natasha yazıyor")
         typingLine.isHidden = true
-        bubble.addSubview(typingLine)
-        for view in [name, demo, userLine, reply, composer] as [NSView] { bubble.addSubview(view) }
+        bubble.addSubview(footerDock)
+        footerDock.addSubview(typingLine)
+        attachmentList.documentView=attachmentRows;attachmentList.hasVerticalScroller=true;attachmentList.autohidesScrollers=true;attachmentList.drawsBackground=false
+        footerDock.addSubview(attachmentList)
+        for view in [name, demo, userLine, reply] as [NSView] { bubble.addSubview(view) }
+        footerDock.addSubview(composer)
         composer.wantsLayer = true
         composer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.8).cgColor
         composer.layer?.cornerRadius = 20
@@ -817,6 +977,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         input.isVerticallyResizable = true
         input.autoresizingMask = [.width]
         input.textContainer?.widthTracksTextView = true
+        attach.isBordered=false;attach.target=self;attach.action = #selector(attachFile);attach.image=NSImage(systemSymbolName:"paperclip",accessibilityDescription:"Dosya ekle");attach.toolTip="Dosya ekle"
+        composer.addSubview(attach)
         composer.addSubview(send)
         input.drawsBackground = false
         input.focusRingType = .none
@@ -865,6 +1027,8 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
                 self.stepMotion(horizontalOnly:true)
             }
         }
+        if let timer {RunLoop.main.add(timer,forMode:.common)}
+        if let gaitTimer {RunLoop.main.add(gaitTimer,forMode:.common)}
         if testMode {
             if CommandLine.arguments.contains("--test-transport") {
                 precondition(ProcessInfo.processInfo.environment["NATASHA_STATE_DIR"] != nil)
@@ -938,7 +1102,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         var y = min(max(bounds.minY, point.y-height/2), bounds.maxY-height)
         if destinationScreen != nil && destination != nil && !expand { y = point.y-ah/2 }
         var badgeY = point.y-ah/2-y
-        if mode == .peek && !expand {
+        if !screenOnly && mode == .peek && !expand {
             // Clip the lower body at the visible desktop edge, including on stacked displays.
             let phase = ticks % 34
             let progress = min(1, max(0, min(CGFloat(phase)/5, CGFloat(26-phase)/5)))
@@ -967,17 +1131,29 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             userLine.frame = NSRect(x: 18, y: 98, width: inner, height: 16)
             reply.frame = NSRect(x: 18, y: userLine.stringValue.isEmpty ? 57 : 50, width: inner, height: 46)
             transcript.isHidden = false
-            let measured = (input.string as NSString).boundingRect(with:NSSize(width:max(40,inner-55),height:1000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:NSFont.systemFont(ofSize:14)]).height
+            let measured = (input.string as NSString).boundingRect(with:NSSize(width:max(40,inner-80),height:1000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:NSFont.systemFont(ofSize:14)]).height
             let composeHeight = min(86,max(40,ceil(measured)+20))
-            bubble.footerHeight = composeHeight+18
-            let bottom: CGFloat = composeHeight + (typingLine.isHidden ? 20 : 48)
-            typingLine.frame = NSRect(x:20,y:composeHeight+14,width:54,height:26)
+            let listHeight=CGFloat(min(3,draftFiles.count))*24
+            let footerHeight=composeHeight+18+listHeight
+            bubble.footerHeight = footerHeight
+            footerDock.frame=NSRect(x:0,y:0,width:bubble.bounds.width,height:footerHeight+(typingLine.isHidden ? 0 : 30))
+            attachmentList.isHidden=draftFiles.isEmpty
+            attachmentList.frame=NSRect(x:20,y:composeHeight+12,width:inner,height:listHeight)
+            let listWidth=max(20,inner-16)
+            attachmentRows.frame=NSRect(x:0,y:0,width:listWidth,height:CGFloat(draftFiles.count)*24)
+            for (i,view) in attachmentRows.subviews.enumerated() {
+                let y=CGFloat(i/2)*24
+                view.frame = i.isMultiple(of:2) ? NSRect(x:4,y:y+4,width:listWidth-34,height:18) : NSRect(x:listWidth-26,y:y,width:24,height:24)
+            }
+            let bottom = footerDock.frame.maxY+2
+            typingLine.frame = NSRect(x:18,y:footerHeight+2,width:54,height:26)
             transcript.frame = NSRect(x:12,y:bottom,width:inner+8,height:max(40,bubble.bounds.height-bottom-70))
             userLine.isHidden = true
             reply.isHidden = !rows.isEmpty
             if rows.isEmpty { reply.frame.origin.y = bubble.bounds.midY }
             composer.frame = NSRect(x: 15, y: 10, width: inner+6, height: composeHeight)
-            draftScroll.frame = NSRect(x:8,y:7,width:composer.bounds.width-48,height:composeHeight-14)
+            attach.frame=NSRect(x:3,y:6,width:26,height:26)
+            draftScroll.frame = NSRect(x:30,y:7,width:composer.bounds.width-70,height:composeHeight-14)
             input.minSize = NSSize(width:0,height:draftScroll.contentSize.height)
             input.setFrameSize(NSSize(width:draftScroll.contentSize.width,height:max(input.frame.height,draftScroll.contentSize.height)))
             send.frame = NSRect(x: composer.bounds.width-32, y: 5, width: 26, height: 26)
@@ -995,7 +1171,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         if mode == .hidden { setMode(.fixed) }
         unread = false
         layout(expand: true)
-        transcript.display(rows)
+        transcript.display(rows,revealLatest:true)
         if !testMode {
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
@@ -1004,6 +1180,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
 
     func collapse() {
+        if browsed || pageRequest != nil { rows=latest;hasEarlier=latestHasEarlier;browsed=false;pageRequest=nil;transcript.display(rows,revealLatest:true) }
         panel.makeFirstResponder(nil)
         layout(expand: false)
         if !testMode { panel.resignKey(); if mode != .hidden { panel.orderFrontRegardless() } }
@@ -1011,7 +1188,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
 
     @objc func submit() {
         let text = input.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, sendingID == nil else { return }
+        guard (!text.isEmpty || !draftFiles.isEmpty), sendingID == nil else { return }
         guard paired else {
             reply.stringValue = "Bağlantı kurulunca gönderebilirsin."
             return
@@ -1020,13 +1197,44 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         sendingID = id
         revealSentID = id
         submittedText = text
-        do { try bridge.send(text, id: id) } catch { disconnected() }
+        do {
+            if !draftFiles.isEmpty { try bridge.sendFiles(draftFiles.map { ["mime":$0.mime,"data":$0.data.base64EncodedString()] },text:text,id:id) }
+            else { try bridge.send(text,id:id) }
+        } catch { disconnected() }
     }
 
     func apply(_ update: BridgeUpdate) {
+        if let id=update.exportID,let url=exports.removeValue(forKey:id) {
+            guard let encoded=update.fileData,let data=Data(base64Encoded:encoded),!data.isEmpty else {problem("Ek bulunamadı.");return}
+            do {try data.write(to:url,options:.atomic)} catch {problem("Ek kaydedilemedi.")};return
+        }
+        if let n=update.preview,let days=update.days {
+            let alert=NSAlert();alert.messageText=days==0 ? "Geçmiş süresiz saklansın mı?" : "Geçmiş " + String(days) + " gün saklansın mı?"
+            alert.informativeText=String(n)+" eski konuşma kaydı ve bunlara ait ekler temizlenecek. Bekleyen mesajlar korunur."
+            alert.addButton(withTitle:"Uygula");alert.addButton(withTitle:"Vazgeç")
+            if alert.runModal() == .alertFirstButtonReturn {try? bridge.screen(["action":"setRetention","days":String(days)])};return
+        }
+        if update.resetHistory==true { browsed=false;pageRequest=nil;rows=latest;hasEarlier=latestHasEarlier;transcript.display(rows,revealLatest:true);return }
+        if let part=update.page {
+            guard expanded, pageRequest != nil, pageRequest==update.request else{return}
+            pageRequest=nil;browsed=true;hasEarlier=update.hasMore ?? false
+            rows=mergeHistory(part,rows);transcript.display(rows,preserveAnchor:true);return
+        }
+        if let point=update.screenTrace {
+            screenCompanion.trace.mark(point.id,point.event,at:point.time);return
+        }
         if let score = update.sampleScore { react(score); return }
-        if let id = update.sampleFailure, screenCompanion.accepts(id) {
-            screenItem.title = "Eşlik açık · İletilemedi · Kapat"; return
+        if let id = update.sampleProgress, screenCompanion.pending == id {
+            if update.sampleStage=="refreshed" {screenCompanion.refreshed(id);return}
+            if update.sampleStage=="read" {screenCompanion.markRead(id)}
+            screenItem.title = update.sampleStage == "read" ? "Görüntü istendi · Skor bekleniyor" : "İstek kabul edildi · Görüntünün istenmesi bekleniyor"
+            return
+        }
+        if let id = update.sampleFailure, screenCompanion.pending == id {
+            screenCompanion.trace.mark(id,"Örnek başarısız: "+(update.sampleStage ?? "timeout"))
+            stopCompanion()
+            screenItem.title = ["not_read":"Görüntü aracı çağrılmadı","no_score":"Görüntü istendi, skor dönmedi","delivery":"İstek teslim edilemedi","unpaired":"Etkin eşleşme bulunamadı"][update.sampleStage ?? ""] ?? "Eşlik zaman aşımı"
+            return
         }
         if screenCompanion.enabled && (update.paired == false || update.online == false) { stopCompanion() }
         if let text=update.instruction {
@@ -1051,10 +1259,14 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             } else {
                 reply.stringValue = paired ? "Mesajını yazabilirsin." : "Natasha bağlantısı bekleniyor."
             }
-            rows = update.history ?? update.message.map { [$0] } ?? []
+            latest = update.history ?? update.message.map { [$0] } ?? []
+            latestHasEarlier=update.hasMore ?? false
+            if browsed || pageRequest != nil { rows=mergeHistory(rows,latest) }
+            else { rows=latest;hasEarlier=latestHasEarlier }
+            if let days=update.days {for item in retentionMenu.items {item.state=item.tag==days ? .on : .off}}
             tunnelOnline = update.online ?? false
             updatePresence()
-            let answers=Set(rows.filter { $0.answer != nil }.map { $0.id })
+            let answers=Set(latest.filter { $0.answer != nil }.map { $0.id })
             if let previous=knownAnswers, !answers.subtracting(previous).isEmpty && !expanded && !testMode {
                 unread=true
                 let content=UNMutableNotificationContent()
@@ -1075,6 +1287,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             }
         }
         if let id = update.accepted, id == sendingID {
+            clearAttachment()
             if input.string.trimmingCharacters(in: .whitespacesAndNewlines) == submittedText {
                 input.string = ""
             }
@@ -1099,33 +1312,129 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
 
     let screenCompanion = ScreenCompanion()
     let screenItem = NSMenuItem()
+    var drawSample:String?
+    weak var drawImage:NSImage?
+    private var timingWindow:NSWindow?
+    private var timingText:NSTextView?
+    private var timingRefresh=false
+    func refreshTimingSoon() {
+        guard timingWindow?.isVisible==true,!timingRefresh else{return}
+        timingRefresh=true
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.25) { [weak self] in
+            guard let self else{return};self.timingRefresh=false
+            if self.timingWindow?.isVisible==true {self.timingText?.string=self.screenCompanion.trace.report()}
+        }
+    }
+    @objc func saveTiming() {
+        let save=NSSavePanel();save.nameFieldStringValue="Natasha-zaman-cizelgesi.txt"
+        guard save.runModal() == .OK,let url=save.url else{return}
+        do {try screenCompanion.trace.report().write(to:url,atomically:true,encoding:.utf8)}
+        catch {problem("Zaman çizelgesi kaydedilemedi.")}
+    }
+    @objc func showTiming() {
+        if timingWindow==nil {
+            let window=NSWindow(contentRect:NSRect(x:0,y:0,width:840,height:540),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+            window.title="Eşlik zaman çizelgesi";window.isReleasedWhenClosed=false;window.minSize=NSSize(width:560,height:300)
+            let view=window.contentView!
+            let save=NSButton(title:"Raporu kaydet…",target:self,action:#selector(saveTiming))
+            save.frame=NSRect(x:12,y:8,width:138,height:30);view.addSubview(save)
+            let scroll=NSScrollView(frame:NSRect(x:0,y:46,width:840,height:494))
+            scroll.autoresizingMask=[.width,.height];scroll.hasVerticalScroller=true
+            let text=NSTextView(frame:scroll.bounds)
+            text.isEditable=false;text.isSelectable=true;text.isVerticallyResizable=true;text.autoresizingMask=[.width]
+            text.font=NSFont.monospacedSystemFont(ofSize:12,weight:.regular);text.textContainerInset=NSSize(width:12,height:8)
+            scroll.documentView=text;view.addSubview(scroll);timingWindow=window;timingText=text;window.center()
+        }
+        timingText?.string=screenCompanion.trace.report()
+        NSApp.activate(ignoringOtherApps:true);timingWindow?.makeKeyAndOrderFront(nil)
+    }
+    let screenResult = NSMenuItem(title:"Son yorum: —",action:nil,keyEquivalent:"")
+    let intervalMenu = NSMenu(title:"Yorumlama aralığı")
+    @objc func chooseScreenInterval(_ item:NSMenuItem) {
+        screenCompanion.setInterval(item.tag)
+        if !testMode { UserDefaults.standard.set(screenCompanion.interval,forKey:"screenIntervalSeconds") }
+        for option in intervalMenu.items { option.state = option.tag == screenCompanion.interval ? .on : .off }
+    }
+    var disabledReactions=Set<Int>()
+    var screenOnly=false
+    @objc func toggleReaction(_ sender:NSMenuItem) {
+        let id=sender.tag
+        if disabledReactions.contains(id) { disabledReactions.remove(id) } else { disabledReactions.insert(id) }
+        sender.state=disabledReactions.contains(id) ? .off : .on
+        if !testMode {UserDefaults.standard.set(Array(disabledReactions).sorted(),forKey:"excludedScreenReactions")}
+        renderDrawnMotion(now:ProcessInfo.processInfo.systemUptime)
+    }
+    func setScreenOnly(_ active:Bool) {
+        guard screenOnly != active || active else{return}
+        screenOnly=active;workStreak=0;reactionMood=nil;reactionWork=false
+        selectedMood=nil;destination=nil;destinationScreen=nil;verticalStart=nil
+        resetLeisure()
+        layout(expand:expanded)
+        renderDrawnMotion(now:ProcessInfo.processInfo.systemUptime)
+    }
     var workStreak = 0
     var reactionStart = 0.0
     var reactionMood:Int?
     var reactionWork = false
 
     func stopCompanion() {
+        drawSample=nil;drawImage=nil
         screenCompanion.stop()
-        workStreak = 0; reactionMood = nil; reactionWork = false
+        screenResult.title="Son yorum: —"; workStreak = 0; reactionMood = nil; reactionWork = false
     }
     @objc func stopScreenSharing(_ note:Notification) { stopCompanion() }
     @objc func toggleCompanion() {
         if screenCompanion.enabled { stopCompanion(); return }
         let alert = NSAlert()
-        alert.messageText = "Natasha seçtiğin pencereye eşlik etsin mi?"
-        alert.informativeText = "Yaklaşık 45 saniyede bir seçtiğin pencerenin küçültülmüş görüntüsü mevcut eşleşmen üzerinden yorumlanmak üzere ChatGPT’ye sunulur. Sağ tık → Ayarlar’dan kapatabilirsin."
+        alert.messageText = "Natasha hangi ekrana eşlik etsin?"
+        alert.informativeText = "Seçtiğin ekranın veya pencerenin küçültülmüş görüntüsü yaklaşık \(screenCompanion.interval) saniyede bir yorumlanmak üzere ChatGPT’ye sunulur. Tüm ekranda görünen diğer pencereler ve bildirimler de görüntüye girebilir. Sağ tık → Ayarlar’dan kapatabilirsin."
         guard paired && tunnelOnline else {
             alert.messageText = "Önce Natasha sohbetine bağlan"; alert.informativeText = "Eşlik için etkin bir tünel ve eşleşme gerekiyor."; alert.runModal(); return
         }
-        alert.addButton(withTitle:"Pencere seç…"); alert.addButton(withTitle:"Vazgeç")
-        if alert.runModal() == .alertFirstButtonReturn { screenCompanion.selectWindow() }
+        alert.addButton(withTitle:"Ekran veya pencere seç…"); alert.addButton(withTitle:"Vazgeç")
+        alert.addButton(withTitle:"Test kartıyla sına")
+        alert.informativeText += " Test kartı seçeneği yalnızca uygulamanın çizdiği örneği gönderir."
+        let choice = alert.runModal()
+        if choice == .alertFirstButtonReturn { screenCompanion.selectContent() }
+        if choice == .alertThirdButtonReturn { screenCompanion.testConnection() }
     }
     func react(_ score:BridgeUpdate.SampleScore) {
-        guard screenCompanion.accepts(score.sample_id) else { return }
+        screenCompanion.trace.mark(score.sample_id,"Skor uygulamaya ulaştı")
+        guard screenCompanion.pending==score.sample_id else {screenCompanion.trace.mark(score.sample_id,"Geç kalan skor yok sayıldı");return}
+        let timing=screenCompanion.timing
+        screenCompanion.validateScore(score.sample_id,apply:{ [weak self] in
+            guard let self,self.screenCompanion.accepts(score.sample_id) else{return}
+            if self.screenCompanion.testing {self.screenCompanion.trace.mark(score.sample_id,"Test kartı tamamlandı"); self.stopCompanion();self.screenItem.title="Test başarılı · Ekrana eşlik et…";return }
+            self.screenCompanion.remember(score)
+            self.applyReaction(score,timing:timing)
+        },stale:{ [weak self] in
+            guard let self else{return}
+            self.reactionMood=nil;self.reactionWork=false;self.workStreak=0
+            self.screenResult.title="Eski kare atlandı · "+timing
+        })
+    }
+    func applyReaction(_ score:BridgeUpdate.SampleScore,timing:String) {
         workStreak = score.activity == "work" && score.activity_score >= 0.75 ? min(2,workStreak+1) : 0
         reactionWork = workStreak >= 2
-        reactionMood = score.tone_score >= 0.85 ? ["happy":0,"sad":1,"surprised":2,"curious":5,"thoughtful":6,"embarrassed":8][score.tone] : nil
-        reactionStart = ProcessInfo.processInfo.systemUptime
+        reactionMood = score.tone_score >= 0.75 ? ["happy":0,"sad":1,"surprised":2,"curious":5,"thoughtful":6,"embarrassed":8][score.tone] : nil
+        reactionStart=ProcessInfo.processInfo.systemUptime
+        if (reactionMood != nil || reactionWork), passageFrame != nil, mode == .fixed, !manualRest, selectedMood==nil, classicSelection==nil, !unread, !expanded, destination==nil,pickers.isEmpty {
+            resetLeisure()
+        }
+        let tone=["happy":"mutlu","sad":"üzgün","surprised":"şaşkın","curious":"meraklı","thoughtful":"düşünceli","embarrassed":"utanmış","neutral":"nötr"][score.tone] ?? "belirsiz"
+        let activity=["work":"çalışma","other":"diğer"][score.activity] ?? "belirsiz"
+        let state:String
+        if reactionMood==nil && !reactionWork {state="Tepki eşiği geçilmedi"}
+        else if mode == .hidden {state="Avatar gizli"}
+        else if unread && !expanded {state="Mesaj bildirimi"}
+        else if reactionMood.map({!disabledReactions.contains($0)}) != true && !(reactionWork && !disabledReactions.contains(-1)) { state="Animasyon kapalı" }
+        else {state="Tepki gösteriliyor"}
+        screenResult.title="Son yorum: "+tone+" %"+String(Int(score.tone_score*100))+" · "+activity+" %"+String(Int(score.activity_score*100))
+        screenResult.title += " · "+timing+" · "+state
+        screenCompanion.trace.mark(score.sample_id,"Tepki kararı: "+state)
+        if let old=drawSample {screenCompanion.trace.mark(old,"Çizimden önce yeni karar geldi")}
+        drawImage=nil;drawSample = screenOnly && state=="Tepki gösteriliyor" ? score.sample_id : nil
+        renderDrawnMotion(now:reactionStart)
     }
     func applicationWillTerminate(_ notification: Notification) {
         stopCompanion()
@@ -1133,6 +1442,90 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
 
     func runChecks() {
+        func screenFixture(_ lines:[String])->CGImage {
+            let card=NSImage(size:NSSize(width:900,height:540),flipped:false) { rect in
+                NSColor.white.setFill();rect.fill()
+                for (index,line) in lines.enumerated() {
+                    (line as NSString).draw(at:NSPoint(x:80,y:450-50*index),withAttributes:[.font:NSFont.monospacedSystemFont(ofSize:24,weight:.regular),.foregroundColor:NSColor.black])
+                }
+                return true
+            }
+            return card.cgImage(forProposedRect:nil,context:nil,hints:nil)!
+        }
+        let codeCard=screenFixture(["import Foundation","class Scheduler","func executeTask","let configuration = options","var pending = queue","return result"])
+        let start=ScreenTiming.now
+        precondition(LocalCodeScene.detect(codeCard))
+        print(String(format:"PASS · synthetic code recognition: %.3f s",ScreenTiming.now-start))
+        precondition(!LocalCodeScene.detect(screenFixture(["A family photo","Open gallery"])))
+        var recent=RecentScreenScores()
+        let digest=SHA256.hash(data:Data([1]))
+        recent.store(.init(sample_id:"a",activity:"other",tone:"sad",activity_score:1,tone_score:1),hash:digest,now:0)
+        precondition(recent.get(digest,id:"b",now:299)?.sample_id=="b")
+        precondition(recent.get(digest,id:"b",now:300)==nil)
+        precondition(recent.get(SHA256.hash(data:Data([2])),id:"b",now:10)==nil)
+
+        precondition(ScreenCompanion.pickerModes.contains(.singleDisplay) && ScreenCompanion.pickerModes.contains(.singleWindow))
+        for seconds in ScreenCompanion.intervals {
+            intervalMenu.performActionForItem(at:intervalMenu.indexOfItem(withTag:seconds))
+            precondition(screenCompanion.interval == seconds)
+            precondition(intervalMenu.items.filter { $0.state == .on }.map { $0.tag } == [seconds])
+        }
+        screenCompanion.setInterval(0)
+        precondition(screenCompanion.interval == 300)
+        let dark=[UInt8](repeating:0,count:32*24*4)
+        var changed=dark
+        changed[0]=255
+        precondition(!ScreenCompanion.different(dark,changed))
+        precondition(ScreenCompanion.different(dark,[UInt8](repeating:230,count:dark.count)))
+        for (tone,id) in [("sad",1),("embarrassed",8)] {
+            applyReaction(.init(sample_id:"fixture",activity:"other",tone:tone,activity_score:0.8,tone_score:0.80),timing:"Test")
+            precondition(reactionMood==id && !reactionWork)
+        }
+        let savedMode=mode
+        mode = .fixed
+        passageFrame=10
+        applyReaction(.init(sample_id:"fixture",activity:"other",tone:"sad",activity_score:0.9,tone_score:0.9),timing:"Test")
+        precondition(passageFrame==nil)
+        manualRest=true;passageFrame=10
+        applyReaction(.init(sample_id:"fixture",activity:"other",tone:"sad",activity_score:0.9,tone_score:0.9),timing:"Test")
+        precondition(passageFrame==10)
+        resetLeisure();mode=savedMode
+        stopCompanion()
+        print("PASS · stable vs changed scene signatures and independent sad/embarrassed reaction scores")
+        disabledRest=Set(sceneNames.indices)
+        precondition(nextAutomaticScene()==nil)
+        disabledRest.remove(3);precondition(nextAutomaticScene()==3)
+        disabledRest=[]
+        let priorMode=mode
+        mode = .roam
+        setScreenOnly(true)
+        precondition(!canChooseScene && restScene == -1)
+        for _ in 0..<400 {updateLeisure();stepMotion()}
+        precondition(destination == nil && passageFrame == nil && badge.image === moodPoses[15])
+        screenCompanion.trace.begin("synthetic-draw","Sentetik tepki başladı")
+        applyReaction(.init(sample_id:"synthetic-draw",activity:"other",tone:"sad",activity_score:0.9,tone_score:0.9),timing:"Test")
+        let drawn=badge.bitmapImageRepForCachingDisplay(in:badge.bounds)!
+        badge.cacheDisplay(in:badge.bounds,to:drawn)
+        let report=screenCompanion.trace.report()
+        precondition(report.contains("AppKit ilk tepki karesini çizdi") && !report.contains("synthetic-draw"))
+        print("PASS · native score decision through actual AppKit draw callback")
+        reactionMood=8;reactionStart=0
+        precondition(renderCompanion(now:100) && badge.image === moodPoses[8])
+        let toggle=NSMenuItem();toggle.tag=8;toggleReaction(toggle)
+        precondition(badge.image === moodPoses[15])
+        toggleReaction(toggle);setScreenOnly(false);mode=priorMode
+        print("PASS · exclusive screen idle, roam suppression, persistent pose and per-reaction switch")
+        let isolated = ScreenCompanion()
+        var sent = 0
+        isolated.output = { _,_ in sent += 1 }
+        isolated.testConnection()
+        let pending = isolated.pending
+        isolated.setInterval(15)
+        isolated.sample()
+        precondition(pending != nil && isolated.pending == pending && sent == 1)
+        isolated.stop()
+        print("PASS · display/window picker configuration, interval menu and pending sample")
+
         precondition(!expanded && !panel.isVisible && frames.count == 6)
         func avatarOnScreen() -> NSRect {
             panel.convertToScreen(badge.convert(badge.bounds, to: nil))
@@ -1256,7 +1649,17 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             transcript.display(rows)
             precondition(initial == transcript.surfaces[key]!.frame, "Second update moved opening bubble")
         }
+        // Use the same update path as a page delivered by the helper.
+        transcript.contentView.scroll(to:NSPoint(x:0,y:30))
+        let key="open-0/me"
+        let y=transcript.surfaces[key]!.frame.minY-transcript.contentView.bounds.minY
+        pageRequest="test-page"
+        apply(try! JSONDecoder().decode(BridgeUpdate.self,from: Data(#"{"request":"test-page","page":[{"id":"earlier","side":0,"created":-10,"body":"test","status":"answered","media":"image/png"}],"hasMore":false}"#.utf8)))
+        precondition(abs(transcript.surfaces[key]!.frame.minY-transcript.contentView.bounds.minY-y)<1)
+        precondition(transcript.fileButtons["earlier/me"] != nil && !hasEarlier && pageRequest==nil)
+        browsed=false
         rows = savedHistory
+        print("PASS · older page keeps visible bubble anchored and exposes its attachment")
         print("PASS · empty to overflowing history on open, fixed bubble and receipt before and after scroller tiling")
         transcript.scrollerStyle = NSScroller.preferredScrollerStyle
         for (state,expected) in [("queued",ReceiptMark.sending),("sent",.sent),("waiting",.delivered),("answered",.read)] {
@@ -1290,8 +1693,16 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         let future=Date().timeIntervalSince1970+30
         for status in ["queued","waiting"] {
             typingSample(status,future)
+            draftFiles=["a.jpg","b.jpg","c.jpg"].map{DraftAttachment(name:$0,mime:"image/jpeg",data:Data([1]))}
+            refreshAttachments()
+            let remove=attachmentRows.subviews.compactMap{$0 as? NSButton}.first{$0.tag==1}!
+            remove.performClick(nil)
+            precondition(draftFiles.map{$0.name}==["a.jpg","c.jpg"] && attach.action == #selector(attachFile) && attach.isEnabled)
+            let indicator=typingLine.convert(typingLine.bounds,to:bubble)
             transcript.contentView.scroll(to:.zero)
-            precondition(!typingLine.isHidden && !bubble.isHidden && typingLine.superview === bubble)
+            precondition(indicator==typingLine.convert(typingLine.bounds,to:bubble) && indicator.minY>=attachmentList.frame.maxY)
+            clearAttachment()
+            precondition(!typingLine.isHidden && !bubble.isHidden && typingLine.superview === footerDock)
             precondition(bubble.bounds.contains(typingLine.frame) && typingLine.frame.minY >= composer.frame.maxY)
             precondition(typingLine.frame.maxY <= transcript.frame.minY)
             let bitmap=typingLine.bitmapImageRepForCachingDisplay(in:typingLine.bounds)!
@@ -1531,6 +1942,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
 }
 
+if CommandLine.arguments.contains("--test-trace-clock") {print(ScreenTiming.now);exit(0)}
 let headless = CommandLine.arguments.contains("--test") || CommandLine.arguments.contains("--test-transport")
 guard let assets = Bundle.main.resourceURL else { exit(2) }
 let frames: [NSImage] = (0..<6).compactMap { n in

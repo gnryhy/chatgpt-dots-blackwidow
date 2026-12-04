@@ -56,6 +56,16 @@ final class Transcript: NSScrollView {
     var icons: [String:ReceiptIcon] = [:]
     var dates: [String:NSTextField] = [:]
     var loaded = false
+    var earlier:(()->Void)?
+    var saveFile:((String,Int)->Void)?
+    var fileButtons:[String:NSButton] = [:]
+    @objc func saveAttachment(_ button:NSButton) {
+        if let key=button.identifier?.rawValue { saveFile?(key,button.tag) }
+    }
+    override func scrollWheel(with event:NSEvent) {
+        super.scrollWheel(with:event)
+        if contentView.bounds.minY < 90 { earlier?() }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -66,8 +76,11 @@ final class Transcript: NSScrollView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func display(_ messages: [BridgeUpdate.Message], revealLatest: Bool = false) {
+    func display(_ messages: [BridgeUpdate.Message], revealLatest: Bool = false, preserveAnchor:Bool = false) {
         let old = contentView.bounds
+        let anchor = preserveAnchor ? surfaces.filter { $0.value.frame.maxY > old.minY }.min { $0.value.frame.minY < $1.value.frame.minY }.map { ($0.key,$0.value.frame.minY-old.minY) } : nil
+        var files:[String:[String]] = [:]
+        var usedFiles=Set<String>()
         let follow = revealLatest || old.maxY >= page.frame.height-8
         var used = Set<String>()
         var shownDates = Set<String>()
@@ -88,7 +101,7 @@ final class Transcript: NSScrollView {
             let natural = (body as NSString).size(withAttributes:[.font:font]).width
             let iconSpace: CGFloat = mark == nil ? 0 : 21
             let detailWidth = (detail as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:10)]).width + iconSpace
-            let w = min(widest,max(60,ceil(max(natural,detailWidth))+24))
+            let w = min(widest,max(files[id] == nil ? 60 : 160,ceil(max(natural,detailWidth))+24))
             let isNew = bubbles[id] == nil
             used.insert(id)
             let text = bubbles[id] ?? NSTextView(frame:.zero)
@@ -120,7 +133,19 @@ final class Transcript: NSScrollView {
             text.layoutManager!.ensureLayout(for:container)
             let h = ceil(text.layoutManager!.usedRect(for:container).height)+16
             let x = mine ? width-w-5 : 5
-            surface.frame = NSRect(x:x,y:y,width:w,height:h+14)
+            let extra = CGFloat(files[id]?.count ?? 0)*26
+            surface.frame = NSRect(x:x,y:y,width:w,height:h+14+extra)
+            for (index,mime) in (files[id] ?? []).enumerated() {
+                let buttonKey = index==0 ? id : id+"#"+String(index)
+                usedFiles.insert(buttonKey)
+                let button=fileButtons[buttonKey] ?? NSButton()
+                button.tag=index
+                button.title = mime.hasPrefix("image/") ? "▧ Görseli kaydet…" : mime.hasPrefix("audio/") ? "♫ Sesi kaydet…" : "▷ Videoyu kaydet…"
+                if (files[id]?.count ?? 0)>1 {button.title = String(index+1)+". "+button.title}
+                button.identifier = NSUserInterfaceItemIdentifier(id); button.target=self; button.action = #selector(saveAttachment(_:))
+                button.frame=NSRect(x:x+6,y:y+h+CGFloat(index)*26,width:w-12,height:24)
+                if fileButtons[buttonKey] == nil { page.addSubview(button); fileButtons[buttonKey]=button }
+            }
             text.frame = NSRect(x:x,y:y,width:w,height:h)
             if isNew {
                 page.addSubview(text)
@@ -135,7 +160,7 @@ final class Transcript: NSScrollView {
                     text.layer?.add(rise,forKey:"rise")
                 }
             }
-            y += h+2
+            y += h+extra+2
             let meta = receipts[id] ?? NSTextField(labelWithString:detail)
             meta.stringValue = detail
             meta.font = .systemFont(ofSize:10)
@@ -157,7 +182,8 @@ final class Transcript: NSScrollView {
             let mark = ReceiptMark(m)
             let status = mark?.title ?? (m.status == "failed" ? "Teslim doğrulanamadı" : "Gönderim durdu")
             let sent = m.created ?? Double(index)
-            timeline.append((sent,m.id+"/me",m.body,true,[stamp(m.created),status].filter{!$0.isEmpty}.joined(separator:" · "),mark))
+            if !m.mediaTypes.isEmpty { files[m.key]=m.mediaTypes }
+            if m.side != 1 { timeline.append((sent,m.id+"/me",m.body,true,[stamp(m.created),status].filter{!$0.isEmpty}.joined(separator:" · "),mark)) }
             if let answer=m.answer {
                 timeline.append((m.answered_at ?? sent+0.001,m.id+"/reply",answer,false,stamp(m.answered_at),nil))
             }
@@ -182,7 +208,9 @@ final class Transcript: NSScrollView {
             }
             line(item.id,item.body,mine:item.mine,detail:item.detail,mark:item.mark)
         }
+        for key in Set(fileButtons.keys).subtracting(usedFiles) {fileButtons.removeValue(forKey:key)?.removeFromSuperview()}
         for key in Set(bubbles.keys).subtracting(used) {
+            fileButtons.removeValue(forKey:key)?.removeFromSuperview()
             icons.removeValue(forKey:key)?.removeFromSuperview()
             surfaces.removeValue(forKey:key)?.removeFromSuperview()
             bubbles.removeValue(forKey:key)?.removeFromSuperview()
@@ -191,7 +219,8 @@ final class Transcript: NSScrollView {
         for key in Set(dates.keys).subtracting(shownDates) { dates.removeValue(forKey:key)?.removeFromSuperview() }
         loaded = true
         page.frame.size = NSSize(width:width,height:max(y,old.height))
-        contentView.scroll(to:NSPoint(x:0,y:follow ? max(0,page.frame.height-old.height) : min(old.minY,max(0,page.frame.height-old.height))))
+        let anchored = anchor.flatMap { key,offset in surfaces[key].map { $0.frame.minY-offset } }
+        contentView.scroll(to:NSPoint(x:0,y:anchored ?? (follow ? max(0,page.frame.height-old.height) : min(old.minY,max(0,page.frame.height-old.height)))))
         reflectScrolledClipView(contentView)
     }
 }
