@@ -854,7 +854,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             item.target=self;item.tag=id;item.state=disabledReactions.contains(id) ? .off : .on
         }
         screenCompanion.sharing = { [weak self] active in self?.setScreenOnly(active) }
-        screenCompanion.sceneChanged = { [weak self] in self?.reactionMood=nil;self?.reactionWork=false }
+        screenCompanion.sceneChanged = { [weak self] in self?.clearReaction("Ekran değişti; seçili tepki bırakıldı") }
         settingsMenu.addItem(screenResult)
         settingsMenu.addItem(withTitle:"Eşlik zaman çizelgesi…",action:#selector(showTiming),keyEquivalent:"").target=self
         screenCompanion.trace.onChange = { [weak self] in self?.refreshTimingSoon() }
@@ -1366,7 +1366,7 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
     func setScreenOnly(_ active:Bool) {
         guard screenOnly != active || active else{return}
-        screenOnly=active;workStreak=0;reactionMood=nil;reactionWork=false
+        screenOnly=active;workStreak=0;reactionMood=nil;reactionWork=false;reactionSample=nil
         selectedMood=nil;destination=nil;destinationScreen=nil;verticalStart=nil
         resetLeisure()
         layout(expand:expanded)
@@ -1376,11 +1376,17 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     var reactionStart = 0.0
     var reactionMood:Int?
     var reactionWork = false
+    var reactionSample:String?
+    /// Drops the selected reaction and timestamps the cause on the sample that produced it.
+    func clearReaction(_ event:String) {
+        if let id=reactionSample, reactionMood != nil || reactionWork {screenCompanion.trace.mark(id,event)}
+        reactionSample=nil;reactionMood=nil;reactionWork=false
+    }
 
     func stopCompanion() {
         drawSample=nil;drawImage=nil
         screenCompanion.stop()
-        screenResult.title="Son yorum: —"; workStreak = 0; reactionMood = nil; reactionWork = false
+        screenResult.title="Son yorum: —"; workStreak = 0; reactionMood = nil; reactionWork = false; reactionSample = nil
     }
     @objc func stopScreenSharing(_ note:Notification) { stopCompanion() }
     @objc func toggleCompanion() {
@@ -1398,39 +1404,49 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         if choice == .alertFirstButtonReturn { screenCompanion.selectContent() }
         if choice == .alertThirdButtonReturn { screenCompanion.testConnection() }
     }
+    /// The score as received, noted before any check of whether it still describes the screen.
+    func arrived(_ score:BridgeUpdate.SampleScore,_ source:ReactionDecision.Source) {
+        screenCompanion.trace.note(score.sample_id,"Gelen skor",ReactionDecision.arrival(score,source))
+    }
     func react(_ score:BridgeUpdate.SampleScore) {
-        screenCompanion.trace.mark(score.sample_id,"Skor uygulamaya ulaştı")
-        guard screenCompanion.pending==score.sample_id else {screenCompanion.trace.mark(score.sample_id,"Geç kalan skor yok sayıldı");return}
+        let trace=screenCompanion.trace
+        trace.mark(score.sample_id,"Skor uygulamaya ulaştı")
+        arrived(score,.remote)
+        guard screenCompanion.pending==score.sample_id else {
+            trace.mark(score.sample_id,"Geç kalan skor yok sayıldı")
+            trace.note(score.sample_id,"Geçerlilik","geç kaldı; bekleyen örnek değil → uygulanmadı");return
+        }
         let timing=screenCompanion.timing
         screenCompanion.validateScore(score.sample_id,apply:{ [weak self] in
             guard let self,self.screenCompanion.accepts(score.sample_id) else{return}
-            if self.screenCompanion.testing {self.screenCompanion.trace.mark(score.sample_id,"Test kartı tamamlandı"); self.stopCompanion();self.screenItem.title="Test başarılı · Ekrana eşlik et…";return }
+            if self.screenCompanion.testing {
+                trace.mark(score.sample_id,"Test kartı tamamlandı");trace.note(score.sample_id,"Sonuç","test kartı; tepki uygulanmaz")
+                self.stopCompanion();self.screenItem.title="Test başarılı · Ekrana eşlik et…";return
+            }
             self.screenCompanion.remember(score)
             self.applyReaction(score,timing:timing)
-        },stale:{ [weak self] in
-            guard let self else{return}
-            self.reactionMood=nil;self.reactionWork=false;self.workStreak=0
-            self.screenResult.title="Eski kare atlandı · "+timing
-        })
+        },stale:{ [weak self] in self?.staleScore(score.sample_id,timing:timing) })
+    }
+    func staleScore(_ id:String,timing:String) {
+        screenCompanion.trace.note(id,"Geçerlilik","ekran değişti; skor eski kareye ait → uygulanmadı")
+        screenCompanion.trace.note(id,"Sonuç","tepki yok; çalışma serisi "+String(workStreak)+"/2 → 0/2")
+        clearReaction("Ekran değişti; seçili tepki bırakıldı");workStreak=0
+        screenResult.title="Eski kare atlandı · "+timing
     }
     func applyReaction(_ score:BridgeUpdate.SampleScore,timing:String) {
-        workStreak = score.activity == "work" && score.activity_score >= 0.75 ? min(2,workStreak+1) : 0
-        reactionWork = workStreak >= 2
-        reactionMood = score.tone_score >= 0.75 ? ["happy":0,"sad":1,"surprised":2,"curious":5,"thoughtful":6,"embarrassed":8][score.tone] : nil
+        let decision=ReactionDecision(score,streak:workStreak,hidden:mode == .hidden,unread:unread && !expanded,disabled:disabledReactions)
+        workStreak=decision.streak;reactionWork=decision.working;reactionMood=decision.mood
+        reactionSample=score.sample_id
         reactionStart=ProcessInfo.processInfo.systemUptime
         if (reactionMood != nil || reactionWork), passageFrame != nil, mode == .fixed, !manualRest, selectedMood==nil, classicSelection==nil, !unread, !expanded, destination==nil,pickers.isEmpty {
             resetLeisure()
         }
-        let tone=["happy":"mutlu","sad":"üzgün","surprised":"şaşkın","curious":"meraklı","thoughtful":"düşünceli","embarrassed":"utanmış","neutral":"nötr"][score.tone] ?? "belirsiz"
-        let activity=["work":"çalışma","other":"diğer"][score.activity] ?? "belirsiz"
-        let state:String
-        if reactionMood==nil && !reactionWork {state="Tepki eşiği geçilmedi"}
-        else if mode == .hidden {state="Avatar gizli"}
-        else if unread && !expanded {state="Mesaj bildirimi"}
-        else if reactionMood.map({!disabledReactions.contains($0)}) != true && !(reactionWork && !disabledReactions.contains(-1)) { state="Animasyon kapalı" }
-        else {state="Tepki gösteriliyor"}
+        let tone=ReactionDecision.tones[score.tone] ?? "belirsiz"
+        let activity=ReactionDecision.activities[score.activity] ?? "belirsiz"
+        let state=decision.state
         screenResult.title="Son yorum: "+tone+" %"+String(Int(score.tone_score*100))+" · "+activity+" %"+String(Int(score.activity_score*100))
         screenResult.title += " · "+timing+" · "+state
+        for (title,text) in [("Ton",decision.tone),("Etkinlik",decision.activity),("Sonuç",decision.result)] {screenCompanion.trace.note(score.sample_id,title,text)}
         screenCompanion.trace.mark(score.sample_id,"Tepki kararı: "+state)
         if let old=drawSample {screenCompanion.trace.mark(old,"Çizimden önce yeni karar geldi")}
         drawImage=nil;drawSample = screenOnly && state=="Tepki gösteriliyor" ? score.sample_id : nil
@@ -1492,6 +1508,70 @@ final class Companion: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         resetLeisure();mode=savedMode
         stopCompanion()
         print("PASS · stable vs changed scene signatures and independent sad/embarrassed reaction scores")
+        func decide(_ tone:String,_ toneScore:Double,_ activity:String,_ activityScore:Double,streak:Int=0,hidden:Bool=false,unread:Bool=false,off:Set<Int>=[])->ReactionDecision {
+            ReactionDecision(.init(sample_id:"decision",activity:activity,tone:tone,activity_score:activityScore,tone_score:toneScore),streak:streak,hidden:hidden,unread:unread,disabled:off)
+        }
+        let under=decide("embarrassed",0.74,"other",0.9),over=decide("embarrassed",0.75,"other",0.9)
+        precondition(under.mood==nil && under.outcome == .idle && over.mood==8 && over.outcome == .mood(8))
+        precondition(decide("embarrassed",0.7499,"other",0.9).tone=="utanmış 0.749 < 0.750 → eşik altı")
+        let once=decide("unknown",0,"work",0.75),twice=decide("unknown",0,"work",0.75,streak:once.streak)
+        precondition(once.streak==1 && once.outcome == .idle && twice.streak==2 && twice.outcome == .work)
+        precondition(decide("unknown",0,"work",0.74,streak:1).streak==0 && decide("unknown",0,"other",1,streak:2).streak==0 && decide("unknown",0,"work",1,streak:2).streak==2)
+        precondition(decide("sad",0.9,"other",0.9,off:[1]).outcome == .disabled && decide("sad",0.9,"other",0.9,off:[-1]).outcome == .mood(1))
+        precondition(decide("sad",0.9,"work",0.9,streak:1,off:[1]).outcome == .work && decide("sad",0.9,"work",0.9,streak:1,off:[1,-1]).outcome == .disabled)
+        precondition(decide("sad",0.9,"other",0.9,hidden:true).outcome == .hidden && decide("sad",0.9,"other",0.9,unread:true).outcome == .unread)
+        precondition(decide("neutral",1,"other",1,hidden:true,unread:true,off:[1]).outcome == .idle)
+        let trace=screenCompanion.trace
+        let diagnosisMode=mode
+        mode = .fixed
+        func diagnose(_ id:String,_ tone:String,_ toneScore:Double,_ activity:String,_ activityScore:Double,_ source:ReactionDecision.Source = .remote)->[String] {
+            let score=BridgeUpdate.SampleScore(sample_id:id,activity:activity,tone:tone,activity_score:activityScore,tone_score:toneScore)
+            trace.begin(id,"Sentetik skor")
+            arrived(score,source);applyReaction(score,timing:"Test")
+            return trace.diagnosis(id)
+        }
+        var explained=[diagnose("diagnosis-neutral","neutral",0.99,"other",0.9),diagnose("diagnosis-under","embarrassed",0.74,"other",0.9)]
+        precondition(reactionMood==nil && explained[0].last=="Sonuç: animasyon yok (nötr ton, çalışma değil)" && explained[1].contains("Ton: utanmış 0.740 < 0.750 → eşik altı"))
+        explained.append(diagnose("diagnosis-work","neutral",0.99,"work",0.75,.local))
+        precondition(workStreak==1 && !reactionWork && explained[2][0].hasPrefix("Gelen skor: yerel kod") && explained[2].contains("Etkinlik: çalışma 0.750 ≥ 0.750 → seri 0/2 → 1/2; ikinci ardışık sonuç bekleniyor"))
+        disabledReactions=[8]
+        explained.append(diagnose("diagnosis-off","embarrassed",0.75,"other",0.9,.cache))
+        precondition(reactionMood==8 && workStreak==0 && explained[3][0].hasPrefix("Gelen skor: önbellek") && explained[3].last=="Sonuç: bastırıldı; utanmış animasyonu kullanıcı tarafından kapalı")
+        disabledReactions=[]
+        precondition(diagnose("diagnosis-on","embarrassed",0.75,"work",0.9).last=="Sonuç: utanmış gösteriliyor" && workStreak==1)
+        trace.begin("diagnosis-stale","Sentetik skor")
+        arrived(.init(sample_id:"diagnosis-stale",activity:"work",tone:"sad",activity_score:0.9,tone_score:0.9),.remote)
+        staleScore("diagnosis-stale",timing:"Test")
+        explained.append(trace.diagnosis("diagnosis-stale"))
+        precondition(workStreak==0 && reactionMood==nil && !reactionWork && explained[4].dropFirst()==["Geçerlilik: ekran değişti; skor eski kareye ait → uygulanmadı","Sonuç: tepki yok; çalışma serisi 1/2 → 0/2"])
+        precondition(Set(explained.map { $0.last!.filter { !$0.isNumber } }).count==5)
+        trace.begin("diagnosis-late","Sentetik skor")
+        react(.init(sample_id:"diagnosis-late",activity:"LEAK-A",tone:"LEAK-T",activity_score:0.9,tone_score:0.9))
+        precondition(trace.diagnosis("diagnosis-late")==["Gelen skor: MCP · ton belirsiz 0.900 · etkinlik belirsiz 0.900","Geçerlilik: geç kaldı; bekleyen örnek değil → uygulanmadı"])
+        let diagnosed=trace.report()
+        precondition(!diagnosed.contains("diagnosis-") && !diagnosed.contains("LEAK") && diagnosed.contains("\n  Gelen skor: MCP · ton nötr 0.990 · etkinlik diğer 0.900\n"))
+        precondition(diagnosed.components(separatedBy:"Ekran değişti; seçili tepki bırakıldı").count==2)
+        mode=diagnosisMode;stopCompanion()
+        let checked=ScreenCompanion()
+        checked.output = { _,_ in }
+        checked.testConnection()
+        let card=checked.pending!
+        var accepted=0
+        checked.trace.begin("closed","Sentetik skor")
+        checked.validateScore("closed",apply:{accepted += 10},stale:{})
+        checked.validateScore(card,apply:{accepted += 1},stale:{})
+        precondition(accepted==1 && checked.trace.diagnosis(card)==["Geçerlilik: test kartı → kabul"] && checked.trace.diagnosis("closed")==["Geçerlilik: bekleyen örnek kapandı → uygulanmadı"])
+        checked.stop()
+        let bounded=ScreenTiming()
+        bounded.note("0","Sonuç","kayıtsız")
+        for n in 0...40 {
+            bounded.begin(String(n),"Sentetik")
+            for text in ["taslak",n==0 ? "ilk" : "sonraki"] {bounded.note(String(n),"Sonuç",text)}
+        }
+        let kept=bounded.report()
+        precondition(bounded.diagnosis("0").isEmpty && bounded.diagnosis("40")==["Sonuç: sonraki"] && kept.components(separatedBy:"\nÖrnek #").count==41)
+        precondition(!kept.contains("kayıtsız") && !kept.contains("taslak") && !kept.contains("ilk"))
+        print("PASS · reaction diagnosis: 0.74/0.75 boundary, work 1/2 then 2/2, switched-off animation, changed screen, late score; 40-sample bound, no ids or received text")
         disabledRest=Set(sceneNames.indices)
         precondition(nextAutomaticScene()==nil)
         disabledRest.remove(3);precondition(nextAutomaticScene()==3)

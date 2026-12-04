@@ -10,15 +10,25 @@ final class ScreenTiming {
     private var order:[String]=[]
     private var events:[String:[(Double,String)]]=[:]
     private var sequence:[String:Int]=[:]
+    private var notes:[String:[(String,String)]]=[:]
     private var next=0
     var onChange:(()->Void)?
     func begin(_ id:String,_ label:String,at time:Double = ScreenTiming.now) {
         if events[id]==nil {
             next+=1;sequence[id]=next;order.append(id);events[id]=[]
-            if order.count>40 {let removed=order.removeFirst();events[removed]=nil;sequence[removed]=nil}
+            if order.count>40 {let removed=order.removeFirst();events[removed]=nil;sequence[removed]=nil;notes[removed]=nil}
         }
         mark(id,label,at:time)
     }
+    /// One diagnosis line per title for a known sample. Callers pass fixed wording, enum labels and numbers only.
+    func note(_ id:String,_ title:String,_ text:String) {
+        guard events[id] != nil else{return}
+        var lines=notes[id] ?? []
+        if let index=lines.firstIndex(where:{$0.0==title}) {lines[index].1=text} else {lines.append((title,text))}
+        notes[id]=lines
+        onChange?()
+    }
+    func diagnosis(_ id:String)->[String] { (notes[id] ?? []).map {$0.0+": "+$0.1} }
     func mark(_ id:String,_ label:String,at time:Double = ScreenTiming.now) {
         guard events[id] != nil else{return}
         if events[id]!.count>=160 {events[id]!.remove(at:1)}
@@ -46,6 +56,7 @@ final class ScreenTiming {
                     lines.append("  "+name+String(format:": %.3f sn",b.0-a.0))
                 }
             }
+            lines += diagnosis(id).map {"  "+$0}
             var previous=first.0
             for (time,label) in points {
                 let clock=format.string(from:Date(timeIntervalSince1970:wallOffset+time))
@@ -70,6 +81,84 @@ struct RecentScreenScores {
     func get(_ hash:SHA256.Digest, id:String, now:Double)->Score? {
         guard let score=entries.last(where:{$0.0==hash && now-$0.1 < 300})?.2 else{return nil}
         return Score(sample_id:id,activity:score.activity,tone:score.tone,activity_score:score.activity_score,tone_score:score.tone_score)
+    }
+}
+
+/// How one score turns into an avatar reaction, and why. Report lines carry enum labels and numbers, never received text.
+struct ReactionDecision {
+    enum Source:String {case local="yerel kod",cache="önbellek",remote="MCP"}
+    enum Outcome:Equatable {case idle,hidden,unread,disabled,mood(Int),work}
+    static let threshold=0.75
+    static let moods=["happy":0,"sad":1,"surprised":2,"curious":5,"thoughtful":6,"embarrassed":8]
+    static let tones=["happy":"mutlu","sad":"üzgün","surprised":"şaşkın","curious":"meraklı","thoughtful":"düşünceli","embarrassed":"utanmış","neutral":"nötr"]
+    static let activities=["work":"çalışma","other":"diğer"]
+    // Truncated, so a printed value reaches the threshold only when the score does.
+    static func number(_ value:Double)->String { String(format:"%.3f",(value*1000+1e-6).rounded(.down)/1000) }
+    static func arrival(_ score:BridgeUpdate.SampleScore,_ source:Source)->String {
+        source.rawValue+" · ton "+(tones[score.tone] ?? "belirsiz")+" "+number(score.tone_score)+" · etkinlik "+(activities[score.activity] ?? "belirsiz")+" "+number(score.activity_score)
+    }
+    let streak:Int
+    let mood:Int?
+    let outcome:Outcome
+    let tone,activity,result:String
+    var working:Bool {streak>=2}
+    var state:String {
+        switch outcome {
+        case .idle: return "Tepki eşiği geçilmedi"
+        case .hidden: return "Avatar gizli"
+        case .unread: return "Mesaj bildirimi"
+        case .disabled: return "Animasyon kapalı"
+        case .mood,.work: return "Tepki gösteriliyor"
+        }
+    }
+    init(_ score:BridgeUpdate.SampleScore,streak prior:Int,hidden:Bool,unread:Bool,disabled:Set<Int>) {
+        let limit=Self.number(Self.threshold)
+        let toneName=Self.tones[score.tone] ?? "belirsiz"
+        let candidate=Self.moods[score.tone]
+        let mood=score.tone_score >= Self.threshold ? candidate : nil
+        let toneCause:String
+        if candidate==nil {
+            tone=toneName+" "+Self.number(score.tone_score)+" → otomatik duygu animasyonu yok"
+            toneCause=toneName+" ton"
+        } else if mood==nil {
+            tone=toneName+" "+Self.number(score.tone_score)+" < "+limit+" → eşik altı"
+            toneCause="duygu eşik altı"
+        } else {
+            tone=toneName+" "+Self.number(score.tone_score)+" ≥ "+limit+" → duygu seçildi"
+            toneCause=""
+        }
+        let qualifies=score.activity=="work" && score.activity_score >= Self.threshold
+        let streak=qualifies ? min(2,prior+1) : 0
+        let series="seri "+String(prior)+"/2 → "+String(streak)+"/2"
+        let workCause:String
+        if score.activity != "work" {
+            activity=(Self.activities[score.activity] ?? "belirsiz")+" "+Self.number(score.activity_score)+" → çalışma değil; "+series
+            workCause="çalışma değil"
+        } else if !qualifies {
+            activity="çalışma "+Self.number(score.activity_score)+" < "+limit+" → eşik altı; "+series
+            workCause="çalışma eşik altı"
+        } else {
+            activity="çalışma "+Self.number(score.activity_score)+" ≥ "+limit+" → "+series+(streak<2 ? "; ikinci ardışık sonuç bekleniyor" : "; çalışma seçildi")
+            workCause="çalışma "+String(streak)+"/2"
+        }
+        let working=streak>=2
+        let moodOn=mood.map {!disabled.contains($0)} == true
+        let workOn=working && !disabled.contains(-1)
+        if mood==nil && !working {
+            outcome = .idle;result="animasyon yok ("+toneCause+", "+workCause+")"
+        } else if hidden {
+            outcome = .hidden;result="bastırıldı; avatar gizli"
+        } else if unread {
+            outcome = .unread;result="bastırıldı; okunmamış mesaj bildirimi öncelikli"
+        } else if let mood,moodOn {
+            outcome = .mood(mood);result=toneName+" gösteriliyor"+(workOn ? " (çalışma da seçili; duygu öncelikli)" : "")
+        } else if workOn {
+            outcome = .work;result="çalışma gösteriliyor"+(mood != nil ? " ("+toneName+" animasyonu kullanıcı tarafından kapalı)" : "")
+        } else {
+            outcome = .disabled
+            result="bastırıldı; "+[mood != nil ? toneName : nil,working ? "çalışma" : nil].compactMap {$0}.joined(separator:" ve ")+" animasyonu kullanıcı tarafından kapalı"
+        }
+        self.streak=streak;self.mood=mood
     }
 }
 
@@ -237,9 +326,15 @@ final class ScreenCompanion: NSObject, SCContentSharingPickerObserver {
         capture(probe:pending,previous:previous)
     }
     func validateScore(_ id:String, apply:@escaping ()->Void, stale:@escaping ()->Void) {
-        guard enabled, pending==id else{return}
-        if capturing { deferredValidation = { [weak self] in self?.validateScore(id,apply:apply,stale:stale) };return }
-        if testing || ProcessInfo.processInfo.systemUptime-sentAt<Double(interval) {apply();return}
+        guard enabled, pending==id else{trace.note(id,"Geçerlilik","bekleyen örnek kapandı → uygulanmadı");return}
+        if capturing {
+            trace.mark(id,"Yakalama sürüyor; geçerlilik kontrolü ertelendi")
+            deferredValidation = { [weak self] in self?.validateScore(id,apply:apply,stale:stale) };return
+        }
+        if testing || ProcessInfo.processInfo.systemUptime-sentAt<Double(interval) {
+            trace.note(id,"Geçerlilik",testing ? "test kartı → kabul" : "örnekleme aralığı içinde → yeniden yakalamadan kabul")
+            apply();return
+        }
         capture(check:id, apply:apply, stale:stale)
     }
     private func capture(check:String?=nil,probe:String?=nil,previous:Double?=nil,apply:(()->Void)?=nil,stale:(()->Void)?=nil) {
@@ -291,6 +386,8 @@ final class ScreenCompanion: NSObject, SCContentSharingPickerObserver {
                     let kind=cached != nil ? "Önceki yorum" : "Yerel kod tanıma"
                     if source != id {self.trace.begin(id,"Ekran yakalama başladı",at:captureStart)}
                     self.trace.mark(id,kind+" tamamlandı")
+                    self.trace.note(id,"Gelen skor",ReactionDecision.arrival(score,cached != nil ? .cache : .local))
+                    self.trace.note(id,"Geçerlilik",cached != nil ? "aynı kare bu paylaşımda yorumlanmıştı → kabul" : "bu yakalamada yerel kod tanındı → kabul")
                     self.changed?("Eşlik açık · Yerelde değerlendirildi · Kapat")
                     self.localResult?(score,kind+String(format:" · %.2f sn",ScreenTiming.now-captureStart))
                     return
@@ -308,7 +405,11 @@ final class ScreenCompanion: NSObject, SCContentSharingPickerObserver {
                 if !self.sentSignature.isEmpty && different {self.sceneChanged?()}
                 if let check {
                     guard self.pending==check else{return}
-                    if !Self.different(signature,self.sentSignature) {self.trace.mark(source,"Güncellik kontrolü bitti");apply?();return}
+                    if !Self.different(signature,self.sentSignature) {
+                        self.trace.mark(source,"Güncellik kontrolü bitti")
+                        self.trace.note(check,"Geçerlilik","ekran yeniden yakalandı, değişmemiş → kabul")
+                        apply?();return
+                    }
                     self.trace.mark(source,"Skor eski ekrana ait; uygulanmadı");stale?()
                     self.pending=nil
                 }
